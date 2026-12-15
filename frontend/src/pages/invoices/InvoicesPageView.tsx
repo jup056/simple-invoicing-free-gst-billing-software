@@ -137,7 +137,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useAuthStore } from '../../store/useAuthStore';
 import KeptDraftNotice from '../../components/KeptDraftNotice';
 import { clearFormDraft, formDraftKey, localDraftStorage, readFormDraft, writeFormDraft } from '../../utils/formDraft';
-import { draftFormName, draftKindOf, hasRealInput, keptNoticeStays, isOfferKind, keptNoticeTitle, newInvoiceDraftFrom, newInvoiceDraftSnapshot, restoredValidUntil, restoresOnSwitch, restoreNewInvoiceDraft, type DraftKind, type NewInvoiceDraft } from '../../utils/newInvoiceDraft';
+import { draftFormName, draftKindOf, hasRealInput, keptNoticeStays, isOfferKind, keptNoticeTitle, newInvoiceDraftFrom, newInvoiceDraftSnapshot, restoredValidUntil, restoresOnSwitch, restoreNewInvoiceDraft, switchesComposer, type DraftKind, type NewInvoiceDraft } from '../../utils/newInvoiceDraft';
 import { defaultPaymentAccountId } from '../../utils/cashBank';
 import {
   billDiscountProblem,
@@ -1702,9 +1702,10 @@ export default function InvoicesPage() {
   }
 
   function changeVoucherType(next: ComposerVoucherType) {
-    switchKeptDraft(draftKindOf(next));
+    /* A cleared form already has today's Valid until: the date on screen was the bill's. */
+    const cleared = switchKeptDraft(draftKindOf(next));
     setVoucherType(next);
-    if (isQuotationVoucher(next) && !validUntilEditedRef.current) {
+    if (!cleared && isQuotationVoucher(next) && !validUntilEditedRef.current) {
       setValidUntil(defaultValidUntil(invoiceDate));
     }
   }
@@ -2587,6 +2588,8 @@ export default function InvoicesPage() {
   const draftEligible = draftKind !== null && draftOtherwiseEligible;
   /* A Valid until the owner picked is kept as picked; one left at its default is worked out again on restore. */
   const draftFormState = { ledgerId: selectedLedgerId, items, referenceNotes, invoiceDate, supplierInvoiceNumber, validUntil: validUntilEditedRef.current ? validUntil : null, today: draftToday };
+  /** The form as Start fresh and a move to another composer leave it. */
+  const emptyDraftForm = { ledgerId: '', items: [createItem(1)], referenceNotes: '', invoiceDate: draftToday, supplierInvoiceNumber: '', validUntil: null, today: draftToday };
   const currentDraft: NewInvoiceDraft = newInvoiceDraftFrom(draftFormState, draftKind ?? 'sales');
   const currentDraftSnapshot = newInvoiceDraftSnapshot(currentDraft);
   const [keptNotice, setKeptNotice] = useState<{ kind: DraftKind; savedAt: number; droppedItems: number; customerDropped: boolean; snapshot: string } | null>(null);
@@ -2686,19 +2689,26 @@ export default function InvoicesPage() {
    * back (with its notice); with real input on screen nothing is restored or replaced, and
    * what is on screen becomes the new type's draft once it changes. The kept bill of the
    * type left stays as it is.
+   *
+   * Between an offer and a bill it is another composer (#1763): the form left is kept, the
+   * form is cleared, and the destination's own kept draft comes back, or the form stays empty.
+   * Returns whether the form was cleared.
    */
-  function switchKeptDraft(to: DraftKind | null) {
+  function switchKeptDraft(to: DraftKind | null): boolean {
     const from = draftKind;
-    if (from === null || to === null || from === to || !draftOtherwiseEligible || !draftRestoreStartedRef.current) return;
+    if (from === null || to === null || from === to || !draftOtherwiseEligible || !draftRestoreStartedRef.current) return false;
     draftSwitchRef.current += 1;
     flushDraft();
     setKeptNotice(null);
+    const otherComposer = switchesComposer(from, to);
+    if (otherComposer) clearComposerForm();
     /* What is on screen now, as the new type's draft: not written until it changes. */
-    draftSavedSnapshotRef.current = newInvoiceDraftSnapshot(newInvoiceDraftFrom(draftFormState, to));
+    draftSavedSnapshotRef.current = newInvoiceDraftSnapshot(newInvoiceDraftFrom(otherComposer ? emptyDraftForm : draftFormState, to));
     const data = composerQuery.data;
     const key = draftKeyFor(to);
-    if (!data || !key || !restoresOnSwitch(draftFormState, from)) return;
+    if (!data || !key || (!otherComposer && !restoresOnSwitch(draftFormState, from))) return otherComposer;
     void restoreKeptDraft(to, key, data);
+    return otherComposer;
   }
 
   /* Restore after the customers and items have loaded: before that every line would look deleted. */
@@ -2742,16 +2752,21 @@ export default function InvoicesPage() {
     if (keptNotice && !keptNoticeStays(keptNotice.snapshot, currentDraftSnapshot, draftEligible)) setKeptNotice(null);
   }, [keptNotice, currentDraftSnapshot, draftEligible]);
 
-  function startFresh() {
-    draftPendingRef.current = null;
-    clearFormDraft(draftKey, localDraftStorage());
-    setKeptNotice(null);
+  /** Empties the form on screen. Every kept draft stays as it is. */
+  function clearComposerForm() {
     setSelectedLedgerId('');
     customerTextRef.current = '';
     setCustomerText('');
     resetInvoiceForm();
-    draftSavedSnapshotRef.current = newInvoiceDraftSnapshot(newInvoiceDraftFrom({ ledgerId: '', items: [createItem(1)], referenceNotes: '', invoiceDate: draftToday, supplierInvoiceNumber: '', validUntil: null, today: draftToday }, draftKind ?? 'sales'));
     setFreshStart((current) => current + 1);
+  }
+
+  function startFresh() {
+    draftPendingRef.current = null;
+    clearFormDraft(draftKey, localDraftStorage());
+    setKeptNotice(null);
+    clearComposerForm();
+    draftSavedSnapshotRef.current = newInvoiceDraftSnapshot(newInvoiceDraftFrom(emptyDraftForm, draftKind ?? 'sales'));
     /* After the remount: the new Customer box only answers a request made after it exists. */
     window.setTimeout(() => setCustomerFocus((current) => ({ id: current.id + 1, open: false })), 0);
   }

@@ -14,6 +14,7 @@ import {
   restoredValidUntil,
   restoresOnSwitch,
   restoreNewInvoiceDraft,
+  switchesComposer,
   NEW_PROFORMA_DRAFT_FORM,
   NEW_QUOTATION_DRAFT_FORM,
   type NewInvoiceDraft,
@@ -261,7 +262,7 @@ describe('purchase draft wiring in the composer (#870, step 2)', () => {
     expect(body).toContain('restoresOnSwitch(draftFormState, from)');
     expect(body).toContain('restoreKeptDraft(to, key, data)');
     // What is on screen is not written to the new type until it changes.
-    expect(body).toContain('draftSavedSnapshotRef.current = newInvoiceDraftSnapshot(newInvoiceDraftFrom(draftFormState, to))');
+    expect(body).toContain('draftSavedSnapshotRef.current = newInvoiceDraftSnapshot(newInvoiceDraftFrom(otherComposer ? emptyDraftForm : draftFormState, to))');
   });
 
   it('the notice title comes from the notice type', () => {
@@ -440,5 +441,65 @@ describe('the kept-draft notice shows every time a draft fills the form (#870, s
   it('uses the shared notice component for sales, purchase, quotation and proforma', () => {
     expect(view).toContain("import KeptDraftNotice from '../../components/KeptDraftNotice';");
     expect(view).toContain('saveLabel={`Create ${documentName}`}');
+  });
+});
+
+describe('an offer and a bill are two composers (#1763)', () => {
+  const view = fs.readFileSync(path.resolve(__dirname, '../pages/invoices/InvoicesPageView.tsx'), 'utf8');
+  const block = (name: string) => {
+    const start = view.indexOf(`function ${name}(`);
+    expect(start, name).toBeGreaterThan(0);
+    return view.slice(start, view.indexOf('\n  }\n', start));
+  };
+
+  it('moving between an offer and a bill is another composer, in both directions', () => {
+    for (const offer of ['quotation', 'proforma'] as const) {
+      for (const bill of ['sales', 'purchase'] as const) {
+        expect(switchesComposer(offer, bill), `${offer} to ${bill}`).toBe(true);
+        expect(switchesComposer(bill, offer), `${bill} to ${offer}`).toBe(true);
+      }
+    }
+  });
+
+  it('Sales and Purchase, or Quotation and Proforma, stay one composer', () => {
+    expect(switchesComposer('sales', 'purchase')).toBe(false);
+    expect(switchesComposer('purchase', 'sales')).toBe(false);
+    expect(switchesComposer('quotation', 'proforma')).toBe(false);
+    expect(switchesComposer('proforma', 'quotation')).toBe(false);
+  });
+
+  it('the switch keeps the form left, clears the screen and restores the destination even with real input', () => {
+    const body = block('switchKeptDraft');
+    const kept = body.indexOf('flushDraft();');
+    const cleared = body.indexOf('if (otherComposer) clearComposerForm();');
+    expect(kept).toBeGreaterThan(0);
+    expect(cleared).toBeGreaterThan(kept);
+    expect(body).toContain('const otherComposer = switchesComposer(from, to);');
+    expect(body).toContain('(!otherComposer && !restoresOnSwitch(draftFormState, from))');
+    // A restore still counts the switch, so one that finishes after another move is dropped.
+    expect(body.indexOf('draftSwitchRef.current += 1;')).toBeLessThan(body.indexOf('restoreKeptDraft(to, key, data)'));
+  });
+
+  it('clearing the form never deletes a kept draft; only Start fresh does', () => {
+    const clear = block('clearComposerForm');
+    expect(clear).not.toMatch(/clearFormDraft|writeFormDraft|draftPendingRef/);
+    expect(clear).toContain('resetInvoiceForm();');
+    expect(clear).toContain("setSelectedLedgerId('');");
+    expect(block('switchKeptDraft')).not.toContain('clearFormDraft');
+    expect(block('startFresh')).toContain('clearComposerForm();');
+  });
+
+  it('the cleared form is the baseline, so the destination draft is not written over before it is restored', () => {
+    const empty = { ledgerId: '', items: [createItem(1)], referenceNotes: '', invoiceDate: today, supplierInvoiceNumber: '', validUntil: null, today };
+    for (const kind of ['sales', 'purchase', 'quotation', 'proforma'] as const) {
+      expect(hasRealInput(newInvoiceDraftFrom(empty, kind))).toBe(false);
+    }
+    expect(view).toContain("const emptyDraftForm = { ledgerId: '', items: [createItem(1)], referenceNotes: '', invoiceDate: draftToday, supplierInvoiceNumber: '', validUntil: null, today: draftToday };");
+  });
+
+  it('a Bill type change that clears the form keeps its own default Valid until', () => {
+    const body = block('changeVoucherType');
+    expect(body).toContain('const cleared = switchKeptDraft(draftKindOf(next));');
+    expect(body).toContain('if (!cleared && isQuotationVoucher(next) && !validUntilEditedRef.current)');
   });
 });

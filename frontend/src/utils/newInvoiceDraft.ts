@@ -33,6 +33,15 @@ export function isOfferKind(kind: DraftKind): kind is 'quotation' | 'proforma' {
   return kind === 'quotation' || kind === 'proforma';
 }
 
+/**
+ * Between an offer (quotation or proforma) and a bill (sales or purchase) is a move to another
+ * composer, not a Bill type change (#1763): the form is cleared and the destination's own kept
+ * draft comes back. Lines only follow a switch within the same composer.
+ */
+export function switchesComposer(from: DraftKind, to: DraftKind): boolean {
+  return isOfferKind(from) !== isOfferKind(to);
+}
+
 export function draftFormName(kind: DraftKind): string {
   switch (kind) {
     case 'purchase': return NEW_PURCHASE_DRAFT_FORM;

@@ -235,7 +235,7 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1440, height: 900 
     });
   }
 
-  test(`quotation draft data survives switching and genuine navigation at ${viewport.width}`, async ({ authedPage: page }) => {
+  test(`quotation data follows a document type switch and stays with the offer on navigation at ${viewport.width}`, async ({ authedPage: page }) => {
     test.setTimeout(60_000);
     await page.setViewportSize(viewport);
     const { purchase } = await demoInvoices(page);
@@ -250,8 +250,6 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1440, height: 900 
       await selectComboboxOption(page, 'invoice-product-1', purchase.items[0].product_name);
       await page.locator('#invoice-quantity-1').fill('7');
       await page.locator('#invoice-price-1').fill('123');
-      const customer = await page.locator('#invoice-ledger').inputValue();
-      const item = await page.locator('#invoice-product-1').inputValue();
       const validity = await page.getByLabel('Valid until', { exact: true }).inputValue();
       const selector = page.locator('#invoice-voucher-type');
       await selector.selectOption('proforma');
@@ -262,18 +260,104 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1440, height: 900 
       else await page.keyboard.press('Alt+i');
       await expect(selector).toHaveValue('sales');
       await expect(page.getByLabel('Bill type', { exact: true }).locator('option')).toHaveCount(6);
-      await expect(page.locator('#invoice-ledger')).toHaveValue(customer);
-      await expect(page.locator('#invoice-product-1')).toHaveValue(item);
-      await expect(page.locator('#invoice-quantity-1')).toHaveValue('7');
-      await expect(page.locator('#invoice-price-1')).toHaveValue('123');
+      // The bill composer is another page (#1763): the offer stays in its own kept draft.
+      await expect(page.locator('#invoice-ledger')).toHaveValue('');
+      await expect(page.locator('#invoice-product-1')).toHaveValue('');
+      await expect(page.locator('#invoice-quantity-1')).not.toHaveValue('7');
       await expect(page.getByRole('button', { name: 'Create invoice', exact: true })).toBeVisible();
       await expect(page.locator('.status-chip', { hasText: /invoices? listed/ })).toHaveCount(1);
       await selector.selectOption('purchase');
       await sidebar(page);
       await expect(selector).toHaveValue('purchase');
-      await expect(page.locator('#invoice-quantity-1')).toHaveValue('7');
     }
     expect(saves).toEqual([]);
+  });
+
+  /* #1763: an offer composer and the bill composer are two pages, each with its own kept draft. */
+  test(`offer and sales bill keep their own drafts across navigation at ${viewport.width}`, async ({ authedPage: page }) => {
+    test.setTimeout(90_000);
+    await page.setViewportSize(viewport);
+    const { sales, purchase } = await demoInvoices(page);
+    const billCustomer = sales.ledger_name || sales.ledger.name;
+    const offerCustomer = purchase.ledger_name || purchase.ledger.name;
+    /* The Customer box shows the name, then the GSTIN when there is one. */
+    const named = (name: string) => new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`);
+    const selector = page.locator('#invoice-voucher-type');
+    const quantity = page.locator('#invoice-quantity-1');
+    /* Quantities of each kept draft, by form: what a later edit would have overwritten. */
+    const kept = () => page.evaluate(() => Object.fromEntries(Object.keys(localStorage)
+      .filter((key) => key.startsWith('form_draft:'))
+      .map((key) => [key.split(':').slice(3).join(':'), JSON.parse(localStorage.getItem(key)!).value.lines.map((line: { quantity: string }) => line.quantity)])));
+    const newProforma = async () => {
+      await sidebar(page, '/quotations');
+      await page.getByRole('link', { name: 'New proforma' }).click();
+      await expect(selector).toHaveValue('proforma');
+    };
+
+    // A sales bill with real input, kept.
+    await sidebar(page);
+    await expect(page.getByRole('heading', { name: 'Invoice composer', exact: true })).toBeVisible();
+    await selectComboboxOption(page, 'invoice-ledger', billCustomer);
+    await selectComboboxOption(page, 'invoice-product-1', sales.items[0].product_name);
+    await quantity.fill('2');
+    await expect.poll(kept).toEqual({ 'invoice:new': ['2'] });
+
+    // A proforma with real input; the menu is tapped within the 500 ms, so the leave keeps it.
+    await newProforma();
+    await expect(quantity).not.toHaveValue('2');
+    await selectComboboxOption(page, 'invoice-ledger', offerCustomer);
+    await selectComboboxOption(page, 'invoice-product-1', purchase.items[0].product_name);
+    await quantity.fill('7');
+    await sidebar(page);
+
+    // Back on the bill: the step 1 bill with its notice, nothing from the proforma.
+    await expect(page.getByRole('heading', { name: 'Invoice composer', exact: true })).toBeVisible();
+    await expect(page.getByText('We kept your unfinished bill', { exact: true })).toBeVisible();
+    await expect(page.locator('#invoice-ledger')).toHaveValue(named(billCustomer));
+    await expect(quantity).toHaveValue('2');
+    await quantity.fill('3');
+    await expect.poll(kept).toEqual({ 'invoice:new': ['3'], 'invoice:new:proforma': ['7'] });
+
+    // New proforma again: the proforma with its own notice.
+    await newProforma();
+    await expect(page.getByText('We kept your unfinished proforma invoice', { exact: true })).toBeVisible();
+    await expect(page.locator('#invoice-ledger')).toHaveValue(named(offerCustomer));
+    await expect(quantity).toHaveValue('7');
+
+    // The reverse, on one form: a sales bill switched to Quotation is empty, never the sales lines.
+    await sidebar(page);
+    await expect(quantity).toHaveValue('3');
+    const change = page.getByRole('button', { name: 'Change', exact: true });
+    if (await change.isVisible()) await change.click();
+    await selector.selectOption('quotation');
+    await expect(page.locator('#invoice-ledger')).toHaveValue('');
+    await expect(quantity).not.toHaveValue('3');
+    await expect(page.getByText(/We kept your unfinished/)).toHaveCount(0);
+    // Back to Sales: the bill comes back with its notice, and no stored draft was lost.
+    await selector.selectOption('sales');
+    await expect(page.getByText('We kept your unfinished bill', { exact: true })).toBeVisible();
+    await expect(quantity).toHaveValue('3');
+    await expect.poll(kept).toEqual({ 'invoice:new': ['3'], 'invoice:new:proforma': ['7'] });
+  });
+
+  test(`leaving an offer with no kept bill shows an empty composer at ${viewport.width}`, async ({ authedPage: page }) => {
+    test.setTimeout(60_000);
+    await page.setViewportSize(viewport);
+    const { purchase } = await demoInvoices(page);
+    await sidebar(page, '/quotations');
+    await page.getByRole('link', { name: 'New quotation' }).click();
+    await selectComboboxOption(page, 'invoice-ledger', purchase.ledger_name || purchase.ledger.name);
+    await selectComboboxOption(page, 'invoice-product-1', purchase.items[0].product_name);
+    await page.locator('#invoice-quantity-1').fill('7');
+    await sidebar(page);
+    await expect(page.getByRole('heading', { name: 'Invoice composer', exact: true })).toBeVisible();
+    await expect(page.locator('#invoice-ledger')).toHaveValue('');
+    await expect(page.locator('#invoice-product-1')).toHaveValue('');
+    await expect(page.getByText(/We kept your unfinished/)).toHaveCount(0);
+    // Nothing on the empty bill is written, and the quotation is still kept.
+    await page.waitForTimeout(800);
+    expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith('form_draft:')).map((key) => key.split(':').slice(3).join(':'))))
+      .toEqual(['invoice:new:quotation']);
   });
 
 }
